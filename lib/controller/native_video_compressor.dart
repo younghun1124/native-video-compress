@@ -116,6 +116,34 @@ abstract class NativeVideoController {
     outputFileName = inputFileName;
   }
 
+  /// Cancel ongoing compression
+  ///
+  /// Stops the current compression operation if one is in progress.
+  /// Safe to call even when no compression is running.
+  static Future<void> cancelCompression() async {
+    try {
+      await _channel.invokeMethod('cancelCompression');
+      debugPrint('🛑 Compression cancellation requested');
+    } on PlatformException catch (e) {
+      debugPrint('⚠️ Failed to cancel compression: $e');
+      // Not fatal - compression might not be running
+    }
+  }
+
+  /// Check if compression is currently in progress
+  ///
+  /// Returns true if a compression operation is currently running,
+  /// false otherwise.
+  static Future<bool> isCompressing() async {
+    try {
+      final result = await _channel.invokeMethod('isCompressing');
+      return (result as bool?) ?? false;
+    } on PlatformException catch (e) {
+      debugPrint('⚠️ Failed to check compression status: $e');
+      return false;
+    }
+  }
+
   /// Print video size and resolution
   static Future<void> printVideoInfo(String path) async {
     final file = File(path);

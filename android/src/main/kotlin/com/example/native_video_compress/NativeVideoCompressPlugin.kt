@@ -27,6 +27,12 @@ class NativeVideoCompressPlugin : FlutterPlugin, MethodCallHandler {
     private lateinit var channel: MethodChannel
     private lateinit var context: Context
 
+    // Cancellation support - track active transformer
+    private var currentTransformer: Transformer? = null
+    private var isCompressing: Boolean = false
+    private var progressRunnable: Runnable? = null
+    private val progressHandler = Handler(Looper.getMainLooper())
+
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
         channel = MethodChannel(flutterPluginBinding.binaryMessenger, "native_video_compress")
         channel.setMethodCallHandler(this)
@@ -71,10 +77,32 @@ class NativeVideoCompressPlugin : FlutterPlugin, MethodCallHandler {
                     result = result
                 )
             }
+            "cancelCompression" -> {
+                cancelCompression()
+                result.success(null)
+            }
+            "isCompressing" -> {
+                result.success(isCompressing)
+            }
             else -> {
                 result.notImplemented()
             }
         }
+    }
+
+    private fun cancelCompression() {
+        Log.d("VideoCompress", "🛑 Android: Canceling compression...")
+
+        // Stop progress polling
+        progressRunnable?.let { progressHandler.removeCallbacks(it) }
+        progressRunnable = null
+
+        // Cancel transformer if available
+        currentTransformer?.cancel()
+        currentTransformer = null
+        isCompressing = false
+
+        Log.d("VideoCompress", "✅ Android: Compression cancelled")
     }
 
     private fun compressVideo(
@@ -170,8 +198,9 @@ class NativeVideoCompressPlugin : FlutterPlugin, MethodCallHandler {
 
             // Progress tracking setup
             val progressHolder = ProgressHolder()
-            val progressHandler = Handler(Looper.getMainLooper())
-            var progressRunnable: Runnable? = null
+
+            // Set compressing state
+            isCompressing = true
 
             val transformer = Transformer.Builder(context)
                 .setVideoMimeType(videoMimeType)
@@ -179,8 +208,11 @@ class NativeVideoCompressPlugin : FlutterPlugin, MethodCallHandler {
                 .setEncoderFactory(encoderFactory)
                 .addListener(object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                        // Stop progress polling
+                        // Stop progress polling and clear state
                         progressRunnable?.let { progressHandler.removeCallbacks(it) }
+                        progressRunnable = null
+                        currentTransformer = null
+                        isCompressing = false
 
                         // Send 100% progress
                         sendProgressToFlutter(100)
@@ -221,8 +253,11 @@ class NativeVideoCompressPlugin : FlutterPlugin, MethodCallHandler {
                         exportResult: ExportResult,
                         exportException: ExportException
                     ) {
-                        // Stop progress polling
+                        // Stop progress polling and clear state
                         progressRunnable?.let { progressHandler.removeCallbacks(it) }
+                        progressRunnable = null
+                        currentTransformer = null
+                        isCompressing = false
 
                         Log.e("VideoCompress", "❌ 압축 실패", exportException)
                         result.error(
@@ -233,6 +268,9 @@ class NativeVideoCompressPlugin : FlutterPlugin, MethodCallHandler {
                     }
                 })
                 .build()
+
+            // Store transformer reference for cancellation
+            currentTransformer = transformer
 
             Log.d("VideoCompress", "🚀 Transformer Start...")
             transformer.start(editedMediaItem, outputPath)

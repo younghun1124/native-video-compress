@@ -6,6 +6,12 @@ public class NativeVideoCompressPlugin: NSObject, FlutterPlugin {
 
     private var methodChannel: FlutterMethodChannel?
 
+    // Cancellation support - track active compression sessions
+    private static var currentWriter: AVAssetWriter?
+    private static var currentReader: AVAssetReader?
+    private static var isCompressing: Bool = false
+    private static var shouldCancel: Bool = false
+
     public static func register(with registrar: FlutterPluginRegistrar) {
         let channel = FlutterMethodChannel(name: "native_video_compress", binaryMessenger: registrar.messenger())
         let instance = NativeVideoCompressPlugin()
@@ -47,6 +53,13 @@ public class NativeVideoCompressPlugin: NSObject, FlutterPlugin {
                 result: result
             )
 
+        case "cancelCompression":
+            Self.cancelCompression()
+            result(nil)
+
+        case "isCompressing":
+            result(Self.isCompressing)
+
         default:
             result(FlutterMethodNotImplemented)
         }
@@ -56,6 +69,47 @@ public class NativeVideoCompressPlugin: NSObject, FlutterPlugin {
     private func sendProgress(_ progress: Int) {
         DispatchQueue.main.async {
             self.methodChannel?.invokeMethod("onProgress", arguments: ["progress": progress])
+        }
+    }
+
+    // MARK: - Session Management Helpers
+
+    private static func setWriterReader(writer: AVAssetWriter?, reader: AVAssetReader?) {
+        DispatchQueue.main.async {
+            Self.currentWriter = writer
+            Self.currentReader = reader
+            Self.isCompressing = (writer != nil || reader != nil)
+            Self.shouldCancel = false
+        }
+    }
+
+    private static func clearSessions() {
+        DispatchQueue.main.async {
+            Self.currentWriter = nil
+            Self.currentReader = nil
+            Self.isCompressing = false
+            Self.shouldCancel = false
+        }
+    }
+
+    private static func cancelCompression() {
+        DispatchQueue.main.async {
+            print("🛑 iOS: Canceling compression...")
+            Self.shouldCancel = true
+
+            // Cancel writer if available
+            if let writer = Self.currentWriter, writer.status == .writing {
+                writer.cancelWriting()
+                print("✅ iOS: Writer cancelled")
+            }
+
+            // Reader doesn't have cancel API, but we set shouldCancel flag
+            // The processing loops will check this flag and break
+            if Self.currentReader != nil {
+                print("✅ iOS: Reader cancellation requested (will stop on next check)")
+            }
+
+            Self.clearSessions()
         }
     }
 
@@ -112,6 +166,9 @@ public class NativeVideoCompressPlugin: NSObject, FlutterPlugin {
         do {
             let reader = try AVAssetReader(asset: asset)
             let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+
+            // Register sessions for cancellation support
+            Self.setWriterReader(writer: writer, reader: reader)
 
             // 비디오 코덱 선택
             let codecType: AVVideoCodecType
@@ -223,6 +280,14 @@ public class NativeVideoCompressPlugin: NSObject, FlutterPlugin {
             dispatchGroup.enter()
             writerInput.requestMediaDataWhenReady(on: DispatchQueue(label: "videoQueue")) {
                 while writerInput.isReadyForMoreMediaData {
+                    // Check for cancellation
+                    if Self.shouldCancel {
+                        print("🛑 iOS: Video processing cancelled")
+                        writerInput.markAsFinished()
+                        dispatchGroup.leave()
+                        return
+                    }
+
                     guard reader.status == .reading else {
                         writerInput.markAsFinished()
                         dispatchGroup.leave()
@@ -255,6 +320,14 @@ public class NativeVideoCompressPlugin: NSObject, FlutterPlugin {
                 dispatchGroup.enter()
                 audioWriterInput.requestMediaDataWhenReady(on: DispatchQueue(label: "audioQueue")) {
                     while audioWriterInput.isReadyForMoreMediaData {
+                        // Check for cancellation
+                        if Self.shouldCancel {
+                            print("🛑 iOS: Audio processing cancelled")
+                            audioWriterInput.markAsFinished()
+                            dispatchGroup.leave()
+                            return
+                        }
+
                         guard reader.status == .reading else {
                             audioWriterInput.markAsFinished()
                             dispatchGroup.leave()
@@ -273,10 +346,20 @@ public class NativeVideoCompressPlugin: NSObject, FlutterPlugin {
 
             // 완료 처리
             dispatchGroup.notify(queue: .main) {
+                // Check if cancelled
+                if Self.shouldCancel {
+                    Self.clearSessions()
+                    result(FlutterError(code: "COMPRESSION_CANCELLED",
+                                    message: "Compression was cancelled by user",
+                                    details: nil))
+                    return
+                }
+
                 // Send 100% progress before completion
                 self.sendProgress(100)
 
                 if reader.status == .failed {
+                    Self.clearSessions()
                     result(FlutterError(code: "READ_FAILED",
                                     message: reader.error?.localizedDescription ?? "Unknown",
                                     details: nil))
@@ -284,8 +367,15 @@ public class NativeVideoCompressPlugin: NSObject, FlutterPlugin {
                 }
 
                 writer.finishWriting {
+                    // Clear sessions on completion
+                    Self.clearSessions()
+
                     if writer.status == .completed {
                         result(outputURL.path)
+                    } else if writer.status == .cancelled {
+                        result(FlutterError(code: "COMPRESSION_CANCELLED",
+                                        message: "Compression was cancelled",
+                                        details: nil))
                     } else {
                         result(FlutterError(code: "WRITE_FAILED",
                                         message: writer.error?.localizedDescription ?? "Unknown",
@@ -295,6 +385,7 @@ public class NativeVideoCompressPlugin: NSObject, FlutterPlugin {
             }
 
         } catch {
+            Self.clearSessions()
             result(FlutterError(code: "COMPRESSION_ERROR", message: error.localizedDescription, details: nil))
         }
     }
